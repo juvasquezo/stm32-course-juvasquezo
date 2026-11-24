@@ -17,9 +17,17 @@
  */
 
 #include <stdint.h>
+#include "stm32f4xx_hal.h"
+
+#if (__FPU_PRESENT == 1) && (__FPU_USED == 1)
+    #pragma message("FPU: enabled")
+#else
+    #pragma message("FPU: NOT enabled")
+#endif
 
 int main(void)
 {
-    /* Loop forever */
-	for(;;);
+   while(1){
+
+   }
 }

@@ -16,12 +16,12 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/target.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/gcc-arm-none-eabi.cmake)
 
 # Project definition
-project(Taller_PWM)
+project(Tarea3)
 
 # Enable CMake support for ASM and C/CPP languages
 enable_language(C ASM)
 
-set(PROJECT_NAME Taller_PWM)
+set(PROJECT_NAME Tarea3)
 
 # Create an executable object type
 add_executable(${PROJECT_NAME})
@@ -38,6 +38,8 @@ target_sources(${PROJECT_NAME} PRIVATE
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMSIS_ROOT}/Drivers/CMSIS/Core/Include
     ${CMSIS_ROOT}/Drivers/CMSIS/Device/ST/STM32F4xx/Include
+    ${CMAKE_SOURCE_DIR}/Core/Inc                             # stm32f4xx_hal_conf.h
+    ${CMSIS_ROOT}/Drivers/STM32F4xx_HAL_Driver/Inc           # HAL headers  
 )
 
 # Compiler options
