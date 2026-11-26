@@ -25,6 +25,25 @@ set(PROJECT_NAME Tarea3)
 
 # Create an executable object type
 add_executable(${PROJECT_NAME})
+# ---- Application selector ---------------------------------------------
+# One fixed main.c, several applications: APP decides which app.c is compiled.
+# Each new stage adds its name to the STRINGS list and one APP_DIR_<name> line.
+set(APP "blinky" CACHE STRING "Application to build")
+set_property(CACHE APP PROPERTY STRINGS blinky polling interrupt dma_idle pingpong)
+
+set(APP_DIR_pingpong ${CMAKE_SOURCE_DIR}/Core/app_4_pingpong)
+set(APP_DIR_dma_idle ${CMAKE_SOURCE_DIR}/Core/app_3_dma_idle)
+set(APP_DIR_interrupt ${CMAKE_SOURCE_DIR}/Core/app_2_interrupt)
+set(APP_DIR_blinky  ${CMAKE_SOURCE_DIR}/Core/app_0_blinky)
+set(APP_DIR_polling ${CMAKE_SOURCE_DIR}/Core/app_1_polling)
+
+if(NOT DEFINED APP_DIR_${APP})
+    message(FATAL_ERROR "Unknown APP='${APP}': there is no APP_DIR_${APP} line in CMakeLists.txt")
+endif()
+
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/Core/common)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${APP_DIR_${APP}}/app.c)
+message(STATUS ">>> Building APP = ${APP}")
 
 # Include additional CMake files for flags, components, and files
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/flags.cmake)
@@ -32,6 +51,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/components.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/files.cmake)
 
 target_sources(${PROJECT_NAME} PRIVATE
+    ${CMAKE_SOURCE_DIR}/Core/common/system.c
+    ${CMAKE_SOURCE_DIR}/Core/common/heartbeat.c
+    ${CMAKE_SOURCE_DIR}/Core/common/cmd_parser.c
+    ${CMAKE_SOURCE_DIR}/Core/common/commands.c
     # Project files (main.c, startup, syscall.c and sysmem.c are already
     # listed by the extension in cmake/files.cmake — do not repeat them)
     ${CMAKE_SOURCE_DIR}/Core/Src/stm32f4xx_it.c
@@ -47,6 +70,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_cortex.c
     ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash.c
     ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pwr.c
+    ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_uart.c
+
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
