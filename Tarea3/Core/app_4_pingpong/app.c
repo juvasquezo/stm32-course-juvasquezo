@@ -7,51 +7,41 @@
 #include "system.h"
 
 #define TX_TIMEOUT_MS   100U
-#define RX_DMA_SIZE     32U     /* small on purpose: easy to fill in the experiments */
+#define RX_BLOCK_SIZE   32U     /* small on purpose: long bursts still split in two */
+
+typedef struct {
+    uint8_t data[RX_BLOCK_SIZE];    /* the DMA writes the received bytes here */
+    volatile uint16_t size;         /* bytes received; valid when ready is true */
+    volatile bool ready;            /* true: the block belongs to app_loop() */
+} rx_block_t;
 
 static UART_HandleTypeDef huart2;
 static DMA_HandleTypeDef hdma_usart2_rx;    /* static: the HAL keeps a pointer to it */
-static uint8_t rx_dma_buf[RX_DMA_SIZE];     /* the DMA writes the received bytes here */
-static volatile bool rx_event_ready = false;/* set by the callback, cleared by app_loop() */
-static volatile uint16_t rx_event_size = 0U;
-static volatile uint32_t rx_event_type = 0U;
+static rx_block_t rx_block[2];              /* the two blocks: A (0) and B (1) */
+static volatile uint8_t rx_dma_index = 0U;  /* the block the DMA is filling now */
+static volatile bool rx_paused = false;     /* both blocks were busy: no reception */
+static volatile uint32_t rx_pause_count = 0U;
 static volatile uint32_t rx_error_count = 0U;
 static volatile uint32_t rx_last_error = 0U;
 
 static void uart2_init(void);
 static void uart2_start_rx(void);
 static void uart2_send_text(const char *text);
-static void print_block(uint32_t event_type, uint16_t size);
-static void event_name(uint32_t event_type, char *name, size_t name_size);
 
 /* Runs once at start-up, after the clock and the heartbeat.
    Configures USART2 and its DMA, prints the banner, starts the first reception. */
 void app_init(void)
 {
     uart2_init();
-    uart2_send_text("\r\nStage 3: DMA reception, ended by IDLE.\r\n");
+    uart2_send_text("\r\nStage 4: ping-pong reception.\r\n");
     uart2_start_rx();
 }
 
-/* Runs forever, called from main(). When the callback announces a block,
-   it claims the event and prints the block; then it reports any error. */
+/* Runs forever, called from main(). (Will be updated in the next checkpoint) */
 void app_loop(void)
 {
     static uint32_t reported_errors = 0U;
     char msg[64];
-
-    if (rx_event_ready) {
-        uint16_t size_aux;
-        uint32_t type_aux;
-
-        __disable_irq();                    /* claim the event: no callback in between */
-        size_aux = rx_event_size;
-        type_aux = rx_event_type;
-        rx_event_ready = false;
-        __enable_irq();
-
-        print_block(type_aux, size_aux);
-    }
 
     if (rx_error_count != reported_errors) {
         reported_errors = rx_error_count;
@@ -125,14 +115,23 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
 
 /* Called by the HAL, inside an interrupt, when a block has arrived (IDLE or TC).
    We write our own version because the HAL defines this function as __weak.
-   Size = number of bytes in rx_dma_buf. It announces the block and restarts. */
+   It hands the full block to app_loop() and receives into the other one, if free. */
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
-    if (huart->Instance == USART2) {
-        rx_event_size = Size;
-        rx_event_type = HAL_UARTEx_GetRxEventType(huart);
-        rx_event_ready = true;
-        uart2_start_rx();           /* the DMA fills the same buffer again, from the start */
+    if ((huart->Instance == USART2) &&
+        (HAL_UARTEx_GetRxEventType(huart) != HAL_UART_RXEVENT_HT)) {
+        uint8_t filled_index = rx_dma_index;
+        uint8_t other_index = (uint8_t)(1U - filled_index);
+
+        rx_block[filled_index].size = Size;
+        rx_block[filled_index].ready = true;    /* from now on app_loop() owns it */
+        if (!rx_block[other_index].ready) {
+            rx_dma_index = other_index;         /* the other block is free: use it */
+            uart2_start_rx();
+        } else {
+            rx_paused = true;                   /* both busy: app_loop() restarts later */
+            rx_pause_count++;
+        }
     }
 }
 
@@ -144,7 +143,9 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     if (huart->Instance == USART2) {
         rx_last_error = HAL_UART_GetError(huart);
         rx_error_count++;
-        uart2_start_rx();
+        if (!rx_paused) {
+            uart2_start_rx();                    /* every error stops the reception */
+        }
     }
 }
 
@@ -167,11 +168,12 @@ static void uart2_init(void)
     }
 }
 
-/* Starts a DMA reception into rx_dma_buf that ends at an IDLE line or when the
-   buffer is full. The HAL also turns on the half-transfer event; we turn it off. */
+/* Starts a DMA reception into block rx_dma_index, ending at an IDLE line or
+   when the block is full. The HAL also turns on HT; we turn it off. */
 static void uart2_start_rx(void)
 {
-    if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma_buf, RX_DMA_SIZE) == HAL_OK) {
+    if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_block[rx_dma_index].data,
+                                     RX_BLOCK_SIZE) == HAL_OK) {
         __HAL_DMA_DISABLE_IT(&hdma_usart2_rx, DMA_IT_HT);
     }
 }
@@ -181,46 +183,4 @@ static void uart2_send_text(const char *text)
 {
     (void)HAL_UART_Transmit(&huart2, (const uint8_t *)text,
                             (uint16_t)strlen(text), TX_TIMEOUT_MS);
-}
-
-/* Prints one received block as [EVENT size bytes] 'text', reading rx_dma_buf
-   directly. Bytes that cannot be shown, such as \r, appear as '.'. */
-static void print_block(uint32_t event_type, uint16_t size)
-{
-    char name[5];                           /* room for "IDLE" + '\0' */
-    char text[RX_DMA_SIZE + 1U];
-    char msg[RX_DMA_SIZE + 32U];
-
-    if (size > RX_DMA_SIZE) {
-        size = RX_DMA_SIZE;                 /* never read past the buffer */
-    }
-    for (uint16_t i = 0U; i < size; i++) {
-        uint8_t byte_aux = rx_dma_buf[i];
-        text[i] = ((byte_aux >= 0x20U) && (byte_aux < 0x7FU)) ? (char)byte_aux : '.';
-    }
-    text[size] = '\0';
-    event_name(event_type, name, sizeof name);
-    (void)snprintf(msg, sizeof msg, "[%s %2u bytes] '%s'\r\n",
-                   name, (unsigned int)size, text);
-    uart2_send_text(msg);
-}
-
-/* Writes the name of an event from HAL_UARTEx_GetRxEventType() into name[],
-   an array that belongs to the caller (the same pattern as rx_ring_get()). */
-static void event_name(uint32_t event_type, char *name, size_t name_size)
-{
-    switch (event_type) {
-    case HAL_UART_RXEVENT_IDLE:
-        (void)snprintf(name, name_size, "IDLE");
-        break;
-    case HAL_UART_RXEVENT_TC:
-        (void)snprintf(name, name_size, "TC");
-        break;
-    case HAL_UART_RXEVENT_HT:
-        (void)snprintf(name, name_size, "HT");
-        break;
-    default:
-        (void)snprintf(name, name_size, "?");
-        break;
-    }
 }
