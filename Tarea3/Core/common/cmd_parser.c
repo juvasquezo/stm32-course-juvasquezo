@@ -12,6 +12,7 @@ static const cmd_entry_t cmd_table[] = {
     { "info",  CMD_INFO  },
     { "blink", CMD_BLINK },
     { "echo",  CMD_ECHO  },
+    { "pwm",   CMD_PWM   },
 };
 
 #define CMD_TABLE_LEN  (sizeof cmd_table / sizeof cmd_table[0])

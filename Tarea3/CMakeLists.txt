@@ -55,6 +55,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/Core/common/heartbeat.c
     ${CMAKE_SOURCE_DIR}/Core/common/cmd_parser.c
     ${CMAKE_SOURCE_DIR}/Core/common/commands.c
+    ${CMAKE_SOURCE_DIR}/Core/common/pwm.c
     # Project files (main.c, startup, syscall.c and sysmem.c are already
     # listed by the extension in cmake/files.cmake — do not repeat them)
     ${CMAKE_SOURCE_DIR}/Core/Src/stm32f4xx_it.c
