@@ -1,4 +1,4 @@
-/* Core/app_4_pingpong/app.c — Stage 4: ping-pong reception, DMA transmission, commands */
+/* Aplicación principal: recibe datos por DMA usando dos buffers, interpreta comandos y responde por UART. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,30 +9,30 @@
 #include "commands.h"
 #include "pwm.h"
 
-#define RX_BLOCK_SIZE   32U     /* small on purpose: long bursts still split in two */
-#define TX_BUF_SIZE     256U
-#define LINE_MAX_LEN    63U     /* longest command line, without the '\0' */
+#define RX_BLOCK_SIZE   32U     /* DMA termina la recepción al llenar estos 32 bytes o al detectar inactividad. */
+#define TX_BUF_SIZE     256U    /* Máximo de bytes que se agrupan antes de iniciar una transmisión DMA. */
+#define LINE_MAX_LEN    63U     /* Máxima cantidad de caracteres aceptados antes del terminador de cadena. */
 
 typedef struct {
-    uint8_t data[RX_BLOCK_SIZE];    /* the DMA writes the received bytes here */
-    volatile uint16_t size;         /* bytes received; valid when ready is true */
-    volatile bool ready;            /* true: the block belongs to app_loop() */
+    uint8_t data[RX_BLOCK_SIZE];    /* DMA deposita aquí los bytes que llegan por UART. */
+    volatile uint16_t size;         /* Número de bytes válidos cuando ready está activo. */
+    volatile bool ready;            /* Indica que el ciclo principal puede procesar este bloque. */
 } rx_block_t;
 
-static UART_HandleTypeDef huart2;
-static DMA_HandleTypeDef hdma_usart2_rx;    /* static: the HAL keeps a pointer to it */
-static DMA_HandleTypeDef hdma_usart2_tx;    /* static: the HAL keeps a pointer to it */
-static rx_block_t rx_block[2];              /* the two blocks: A (0) and B (1) */
-static volatile uint8_t rx_dma_index = 0U;  /* the block the DMA is filling now */
-static volatile bool rx_paused = false;     /* both blocks were busy: no reception */
+static UART_HandleTypeDef huart2;           /* Estructura HAL con la configuración, registros y estado de USART2. */
+static DMA_HandleTypeDef hdma_usart2_rx;    /* Canal que mueve datos desde USART2 hacia la memoria. */
+static DMA_HandleTypeDef hdma_usart2_tx;    /* Canal que mueve datos desde la memoria hacia USART2. */
+static rx_block_t rx_block[2];              /* Un bloque se procesa mientras DMA puede llenar el otro. */
+static volatile uint8_t rx_dma_index = 0U;  /* Índice del bloque que DMA está llenando actualmente. */
+static volatile bool rx_paused = false;     /* Se activa si ambos bloques quedaron pendientes de procesar. */
 static volatile uint32_t rx_pause_count = 0U;
 static volatile uint32_t rx_error_count = 0U;
 static volatile uint32_t rx_last_error = 0U;
 
-static uint8_t tx_fill[TX_BUF_SIZE];        /* app_loop() adds text here */
+static uint8_t tx_fill[TX_BUF_SIZE];        /* Respuestas pendientes de enviar cuando el DMA de transmisión quede libre. */
 static uint16_t tx_fill_len = 0U;
-static uint8_t tx_dma_buf[TX_BUF_SIZE];     /* the DMA reads from here while it sends */
-static volatile bool tx_busy = false;       /* true while the DMA is sending */
+static uint8_t tx_dma_buf[TX_BUF_SIZE];     /* Buffer que DMA lee mientras transmite; no debe cambiar durante el envío. */
+static volatile bool tx_busy = false;       /* Evita iniciar una segunda transmisión mientras la primera sigue activa. */
 
 static char line[LINE_MAX_LEN + 1U];
 static uint16_t line_len = 0U;
@@ -46,18 +46,17 @@ static void uart2_flush(void);
 static void line_add_byte(uint8_t new_byte);
 static void line_execute(void);
 
-/* Runs once at start-up, after the clock and the heartbeat.
-   Configures USART2 and its DMA, prints the banner, starts the first reception. */
+/* Se ejecuta una vez al arrancar. Prepara UART, PWM y DMA antes de comenzar a recibir datos. */
 void app_init(void)
 {
+    /* La UART debe estar lista antes de escribir el mensaje inicial o configurar sus canales DMA. */
     uart2_init();
-    pwm_init();                                /* new: the PWM output, at 0 % */
+    pwm_init();                                /* La salida PWM inicia apagada, con ciclo útil de 0 %. */
     uart2_send_text("\r\nStage 4: ping-pong reception.\r\n> ");
     uart2_start_rx();
 }
 
-/* Runs forever, called from main(). Uses the next block once the DMA has
-   finished it, gives it back, and restarts the reception if it was paused. */
+/* El ciclo principal procesa bloques completos sin bloquear la llegada de nuevos datos. */
 void app_loop(void)
 {
     static uint8_t read_index = 0U;
@@ -65,7 +64,8 @@ void app_loop(void)
     static uint32_t reported_pauses = 0U;
     char msg[64];
 
-    /* 1. Use the next block, if the DMA has finished it */
+    /* La interrupción solo marca el bloque como listo. Aquí se procesa byte a byte,
+       fuera de la interrupción, para no retrasar la llegada de nuevos datos. */
     if (rx_block[read_index].ready) {
         bool restart_aux;
 
@@ -73,20 +73,22 @@ void app_loop(void)
             line_add_byte(rx_block[read_index].data[i]);
         }
 
-        __disable_irq();                /* give the block back */
+        /* Protegemos este cambio breve para que la interrupción no reutilice el bloque a medias. */
+        __disable_irq();
         rx_block[read_index].ready = false;
         restart_aux = rx_paused;
         rx_paused = false;
         __enable_irq();
 
         if (restart_aux) {
-            rx_dma_index = read_index;  /* the reception waited for this block */
+            rx_dma_index = read_index;
             uart2_start_rx();
         }
-        read_index = (uint8_t)(1U - read_index); /* blocks are used in turn: A, B, A... */
+        /* Alternamos entre los dos buffers: 0, 1, 0, 1. */
+        read_index = (uint8_t)(1U - read_index);
     }
 
-    /* 2. Report what the interrupts saw */
+    /* Los errores y pausas se cuentan en interrupciones y se muestran aquí de forma segura. */
     if (rx_error_count != reported_errors) {
         reported_errors = rx_error_count;
         (void)snprintf(msg, sizeof msg, "\r\n[uart error 0x%02lX, reception restarted]\r\n",
@@ -98,34 +100,31 @@ void app_loop(void)
         uart2_send_text("\r\n[reception paused: both blocks busy, data lost]\r\n");
     }
 
-    /* 3. Start sending the text that is waiting */
+    /* Si la transmisión está libre, enviamos las respuestas acumuladas. */
     uart2_flush();
 }
 
-/* ---- Interrupt side ---------------------------------------------------- */
+/* Las siguientes funciones son llamadas por el hardware cuando ocurren eventos de UART o DMA. */
 
-/* Interrupt handler of USART2: the IDLE line and reception errors arrive here. */
+/* USART2 avisa aquí cuando detecta línea inactiva, recepción completa o un error. */
 void USART2_IRQHandler(void)
 {
     HAL_UART_IRQHandler(&huart2);
 }
 
-/* Interrupt handler of DMA1 stream 5: "buffer full" (TC) and DMA errors arrive here.
-   Without it, the HAL never learns that the DMA has finished. */
+/* DMA1 Stream5 informa que el buffer de recepción terminó o que ocurrió un error. */
 void DMA1_Stream5_IRQHandler(void)
 {
     HAL_DMA_IRQHandler(&hdma_usart2_rx);
 }
 
-/* Interrupt handler of DMA1 stream 6: the TX stream reports its progress here. */
+/* DMA1 Stream6 informa que la transmisión de una respuesta ya terminó. */
 void DMA1_Stream6_IRQHandler(void)
 {
     HAL_DMA_IRQHandler(&hdma_usart2_tx);
 }
 
-/* Called by HAL_UART_Init() just before it writes the USART registers.
-   We write our own version because the HAL defines this function as __weak.
-   It prepares everything around USART2: clocks, pins, DMA stream and NVIC. */
+/* La HAL llama esta función durante la inicialización para preparar relojes, pines, DMA e interrupciones de USART2. */
 void HAL_UART_MspInit(UART_HandleTypeDef *huart)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -134,12 +133,13 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
         return;
     }
 
-    /* 1. Clocks: USART2, its pins (GPIOA) and the DMA controller (DMA1) */
+    /* Activamos todos los periféricos que participarán en la comunicación. */
     __HAL_RCC_USART2_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_DMA1_CLK_ENABLE();
 
-    /* 2. Pins: PA2 = TX, PA3 = RX, both handed to USART2 through AF7 */
+    /* PA2 transmite y PA3 recibe; AF7 conecta ambos pines internamente a USART2.
+       Sin AF7 seguirían siendo GPIO normales y USART2 no tendría acceso físico a ellos. */
     gpio.Pin       = GPIO_PIN_2 | GPIO_PIN_3;
     gpio.Mode      = GPIO_MODE_AF_PP;
     gpio.Pull      = GPIO_PULLUP;
@@ -147,28 +147,31 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
     gpio.Alternate = GPIO_AF7_USART2;
     HAL_GPIO_Init(GPIOA, &gpio);
 
-    /* 3. DMA: stream 5, channel 4 is the request line of USART2_RX */
+    /* Stream5 y canal4 corresponden a USART2_RX. DMA mantiene fija la dirección
+       del registro UART y avanza una posición de memoria por cada byte recibido. */
     hdma_usart2_rx.Instance                 = DMA1_Stream5;
     hdma_usart2_rx.Init.Channel             = DMA_CHANNEL_4;
     hdma_usart2_rx.Init.Direction           = DMA_PERIPH_TO_MEMORY;
-    hdma_usart2_rx.Init.PeriphInc           = DMA_PINC_DISABLE;   /* same data register */
-    hdma_usart2_rx.Init.MemInc              = DMA_MINC_ENABLE;    /* next buffer position */
+    hdma_usart2_rx.Init.PeriphInc           = DMA_PINC_DISABLE;
+    hdma_usart2_rx.Init.MemInc              = DMA_MINC_ENABLE;
     hdma_usart2_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
     hdma_usart2_rx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
-    hdma_usart2_rx.Init.Mode                = DMA_NORMAL;         /* stop when full */
+    hdma_usart2_rx.Init.Mode                = DMA_NORMAL;
     hdma_usart2_rx.Init.Priority            = DMA_PRIORITY_HIGH;
     hdma_usart2_rx.Init.FIFOMode            = DMA_FIFOMODE_DISABLE;
     if (HAL_DMA_Init(&hdma_usart2_rx) != HAL_OK) {
         Error_Handler();
     }
-    __HAL_LINKDMA(huart, hdmarx, hdma_usart2_rx);   /* the UART handle now knows its DMA */
+    /* Vinculamos el DMA al manejador UART para que la HAL pueda usar ambos juntos. */
+    __HAL_LINKDMA(huart, hdmarx, hdma_usart2_rx);
 
-    /* 3b. DMA for TX: stream 6, channel 4 is the request line of USART2_TX */
+    /* Stream6 y canal4 corresponden a USART2_TX: la memoria avanza por el mensaje,
+       mientras la dirección del registro de datos UART permanece fija. */
     hdma_usart2_tx.Instance                 = DMA1_Stream6;
     hdma_usart2_tx.Init.Channel             = DMA_CHANNEL_4;
     hdma_usart2_tx.Init.Direction           = DMA_MEMORY_TO_PERIPH;
-    hdma_usart2_tx.Init.PeriphInc           = DMA_PINC_DISABLE;   /* same data register */
-    hdma_usart2_tx.Init.MemInc              = DMA_MINC_ENABLE;    /* next buffer position */
+    hdma_usart2_tx.Init.PeriphInc           = DMA_PINC_DISABLE;
+    hdma_usart2_tx.Init.MemInc              = DMA_MINC_ENABLE;
     hdma_usart2_tx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
     hdma_usart2_tx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
     hdma_usart2_tx.Init.Mode                = DMA_NORMAL;
@@ -179,7 +182,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
     }
     __HAL_LINKDMA(huart, hdmatx, hdma_usart2_tx);
 
-    /* 4. NVIC: the DMA stream (TC) and USART2 (IDLE, errors) */
+    /* Registramos en NVIC las interrupciones de los dos streams y de USART2. */
     HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 2, 0);
     HAL_NVIC_EnableIRQ(DMA1_Stream5_IRQn);
     HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 2, 0);
@@ -188,9 +191,8 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
     HAL_NVIC_EnableIRQ(USART2_IRQn);
 }
 
-/* Called by the HAL, inside an interrupt, when a block has arrived (IDLE or TC).
-   We write our own version because the HAL defines this function as __weak.
-   It hands the full block to app_loop() and receives into the other one, if free. */
+/* La HAL ejecuta esta función al terminar un bloque por inactividad o por llenarse.
+   IDLE permite procesar comandos cortos sin esperar a completar los 32 bytes. */
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
     if ((huart->Instance == USART2) &&
@@ -199,20 +201,19 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
         uint8_t other_index = (uint8_t)(1U - filled_index);
 
         rx_block[filled_index].size = Size;
-        rx_block[filled_index].ready = true;    /* from now on app_loop() owns it */
+        rx_block[filled_index].ready = true;
         if (!rx_block[other_index].ready) {
-            rx_dma_index = other_index;         /* the other block is free: use it */
+            rx_dma_index = other_index;
             uart2_start_rx();
         } else {
-            rx_paused = true;                   /* both busy: app_loop() restarts later */
+            /* Si no hay buffer libre, se detiene temporalmente la recepción para no sobrescribir datos. */
+            rx_paused = true;
             rx_pause_count++;
         }
     }
 }
 
-/* Called by the HAL, inside an interrupt, when the last byte has left USART2.
-   We write our own version because the HAL defines this function as __weak.
-   It frees the transmission, so uart2_flush() can send the next text. */
+/* Al salir el último byte, liberamos el canal para poder transmitir la siguiente respuesta. */
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART2) {
@@ -220,27 +221,25 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
     }
 }
 
-/* Called by the HAL, inside an interrupt, when USART2 or its DMA reports an error.
-   We write our own version because the HAL defines this function as __weak.
-   In DMA mode every error stops the reception, so it records the error and restarts. */
+/* Guarda el error reportado por UART/DMA y vuelve a iniciar la recepción cuando es posible. */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART2) {
         rx_last_error = HAL_UART_GetError(huart);
         rx_error_count++;
         if (huart->gState == HAL_UART_STATE_READY) {
-            tx_busy = false;                    /* a transmission error also ends here */
+            tx_busy = false;
         }
         if (!rx_paused) {
-            uart2_start_rx();                   /* every error stops the reception */
+            uart2_start_rx();
         }
     }
 }
 
-/* ---- Private functions ------------------------------------------------- */
+/* Funciones auxiliares usadas solamente por esta aplicación. */
 
-/* Fills the USART2 handle and calls HAL_UART_Init(). Clocks, pins, DMA and NVIC
-   are now set up by HAL_UART_MspInit(), which HAL_UART_Init() calls by itself. */
+/* Completa los parámetros de USART2: 115200 baudios, ocho bits, sin paridad y un bit de parada.
+   Es el formato 115200 8N1, por lo que debe coincidir con el monitor serial. */
 static void uart2_init(void)
 {
     huart2.Instance          = USART2;
@@ -256,8 +255,8 @@ static void uart2_init(void)
     }
 }
 
-/* Starts a DMA reception into block rx_dma_index, ending at an IDLE line or
-   when the block is full. The HAL also turns on HT; we turn it off. */
+/* Inicia DMA sobre el buffer libre. La recepción finaliza al llenarlo o cuando la línea queda inactiva.
+   Se desactiva HT porque la aplicación trabaja con bloques completos, no con medias transferencias. */
 static void uart2_start_rx(void)
 {
     if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_block[rx_dma_index].data,
@@ -266,8 +265,7 @@ static void uart2_start_rx(void)
     }
 }
 
-/* Adds bytes to the text waiting to be sent, and returns at once.
-   If they do not fit, the whole piece is dropped: nothing waits, nothing is cut. */
+/* Agrega datos a la cola de transmisión. Si no caben completos se descartan para no enviar mensajes cortados. */
 static void uart2_send_bytes(const uint8_t *data, uint16_t length)
 {
     if (length > (TX_BUF_SIZE - tx_fill_len)) {
@@ -277,54 +275,53 @@ static void uart2_send_bytes(const uint8_t *data, uint16_t length)
     tx_fill_len = (uint16_t)(tx_fill_len + length);
 }
 
-/* Adds a C string to the text waiting to be sent (see uart2_send_bytes()). */
+/* Convierte una cadena terminada en '\0' en bytes pendientes de transmisión. */
 static void uart2_send_text(const char *text)
 {
     uart2_send_bytes((const uint8_t *)text, (uint16_t)strlen(text));
 }
 
-/* Called at the end of every app_loop(). If the DMA is free and text is waiting,
-   copies it to tx_dma_buf and starts the DMA, so app_loop() can keep adding text. */
+/* Copia el mensaje a un buffer exclusivo de DMA y comienza a enviarlo cuando el canal queda disponible.
+   La copia evita que el contenido cambie mientras DMA todavía lo está leyendo. */
 static void uart2_flush(void)
 {
     if ((!tx_busy) && (tx_fill_len > 0U)) {
         memcpy(tx_dma_buf, tx_fill, tx_fill_len);
-        tx_busy = true;                         /* set first: the callback can be quick */
+        tx_busy = true;
         if (HAL_UART_Transmit_DMA(&huart2, tx_dma_buf, tx_fill_len) == HAL_OK) {
             tx_fill_len = 0U;
         } else {
-            tx_busy = false;                    /* not started: try again next time */
+            tx_busy = false;
         }
     }
 }
 
-/* Adds one received byte to the line being typed, and echoes it.
-   Enter (\r, \n or \r\n) ends the line and runs line_execute(). */
+/* Construye una línea de comando byte a byte y devuelve al monitor los caracteres escritos. */
 static void line_add_byte(uint8_t new_byte)
 {
     static uint8_t previous_byte = 0U;
 
     if ((new_byte == '\n') && (previous_byte == '\r')) {
         previous_byte = new_byte;
-        return;                     /* second half of "\r\n": already handled */
+        return;
     }
     previous_byte = new_byte;
 
-    if ((new_byte == '\r') || (new_byte == '\n')) {     /* end of line */
+    if ((new_byte == '\r') || (new_byte == '\n')) {
         uart2_send_text("\r\n");
         line_execute();
         uart2_send_text("> ");
     } else if (line_len < LINE_MAX_LEN) {
         line[line_len] = (char)new_byte;
         line_len++;
-        uart2_send_bytes(&new_byte, 1U);                /* echo it: added to the text to send */
+        uart2_send_bytes(&new_byte, 1U);
     } else {
-        line_too_long = true;       /* keep reading, but reject the line */
+        /* Leemos hasta el final para mantener sincronía, pero la orden demasiado larga se rechazará. */
+        line_too_long = true;
     }
 }
 
-/* Turns the finished line into a C string, parses it and runs the command,
-   then empties the line for the next one. Empty lines are ignored. */
+/* Termina la cadena, separa las palabras y ejecuta el comando reconocido antes de limpiar la línea. */
 static void line_execute(void)
 {
     cmd_t cmd;
@@ -333,8 +330,8 @@ static void line_execute(void)
     if (line_too_long) {
         uart2_send_text("error: line too long\r\n");
     } else {
-        line[line_len] = '\0';          /* the C string contract */
-        if (cmd_parse(line, &cmd)) {    /* false for an empty line */
+        line[line_len] = '\0';
+        if (cmd_parse(line, &cmd)) {
             commands_execute(&cmd, reply, sizeof reply);
             uart2_send_text(reply);
             uart2_send_text("\r\n");

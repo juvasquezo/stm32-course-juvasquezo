@@ -1,4 +1,4 @@
-/* Core/common/cmd_parser.c - no hardware in this file: it also compiles on a PC */
+/* Analizador de comandos independiente del hardware; solo trabaja con cadenas de texto. */
 #include <string.h>
 #include "cmd_parser.h"
 
@@ -7,6 +7,7 @@ typedef struct {
     cmd_id_t    id;
 } cmd_entry_t;
 
+/* Esta tabla relaciona lo que escribe el usuario con el identificador usado por el programa. */
 static const cmd_entry_t cmd_table[] = {
     { "help",  CMD_HELP  },
     { "info",  CMD_INFO  },
@@ -19,9 +20,7 @@ static const cmd_entry_t cmd_table[] = {
 
 static bool is_separator(char c);
 
-/* Splits a line into words, in place: every separator becomes '\0'.
-   The first word is looked up in cmd_table; the rest become the arguments.
-   Returns false for an empty line. */
+/* Recorre la línea una sola vez. Cada palabra queda terminada en '\0', por lo que no hace falta copiarla. */
 bool cmd_parse(char *line, cmd_t *cmd)
 {
     const char *words[CMD_MAX_ARGS + 1U];
@@ -30,7 +29,7 @@ bool cmd_parse(char *line, cmd_t *cmd)
 
     cmd->too_many_args = false;
 
-    /* 1. Split the line into words: every separator becomes '\0' */
+    /* Los espacios, tabulaciones y finales de línea separan palabras. */
     while (*cursor != '\0') {
         if (is_separator(*cursor)) {
             *cursor = '\0';
@@ -47,10 +46,10 @@ bool cmd_parse(char *line, cmd_t *cmd)
         }
     }
     if (word_count == 0U) {
-        return false;                   /* empty line */
+        return false;
     }
 
-    /* 2. Look up the first word in the table */
+    /* La primera palabra se busca en la tabla para saber qué acción representa. */
     cmd->name = words[0];
     cmd->id = CMD_UNKNOWN;
     for (size_t i = 0U; i < CMD_TABLE_LEN; i++) {
@@ -60,7 +59,7 @@ bool cmd_parse(char *line, cmd_t *cmd)
         }
     }
 
-    /* 3. The remaining words are the arguments */
+    /* Las demás palabras son argumentos que las funciones de comando interpretarán después. */
     cmd->argc = (uint8_t)(word_count - 1U);
     for (uint8_t i = 0U; i < cmd->argc; i++) {
         cmd->argv[i] = words[i + 1U];
@@ -68,7 +67,7 @@ bool cmd_parse(char *line, cmd_t *cmd)
     return true;
 }
 
-/* True for the characters that separate words: space, tab and line endings. */
+/* Indica cuáles caracteres separan palabras dentro de una orden serial. */
 static bool is_separator(char c)
 {
     return (c == ' ') || (c == '\t') || (c == '\r') || (c == '\n');

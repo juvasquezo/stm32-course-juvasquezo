@@ -1,18 +1,19 @@
-/* Core/common/heartbeat.c */
+/* El heartbeat usa TIM2 para cambiar periódicamente el estado del LED de la placa. */
 #include "stm32f411xe.h"
 #include "stm32f4xx_hal.h"
 #include "heartbeat.h"
 #include "system.h"
 
 #define HB_TIM       TIM2
-#define HB_TICK_HZ   10000U        /* counter runs at 10 kHz: 1 tick = 0.1 ms */
+#define HB_TICK_HZ   10000U
 #define HB_LED_PORT  GPIOH
-#define HB_LED_PIN   GPIO_PIN_1    /* LD2 */
+#define HB_LED_PIN   GPIO_PIN_1
 
-static TIM_HandleTypeDef htim_hb;  /* static: only this file can touch it */
+/* Este manejador guarda la configuración de TIM2 solo para este módulo. */
+static TIM_HandleTypeDef htim_hb;
 static volatile uint32_t hb_period_ms;
 
-/* TIM2 sits on APB1: its clock is PCLK1, or 2 x PCLK1 when the APB1 prescaler is not 1 */
+/* TIM2 recibe el reloj de APB1. Con un divisor distinto de uno, los temporizadores usan el doble de PCLK1. */
 static uint32_t hb_timer_clock_hz(void)
 {
     uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
@@ -26,18 +27,18 @@ void heartbeat_init(uint32_t toggle_ms)
 {
     GPIO_InitTypeDef gpio = {0};
 
-    /* 1. Clocks: GPIOA for the LED, TIM2 for the timer */
+    /* Activamos los relojes del puerto donde está el LED y del temporizador TIM2. */
     __HAL_RCC_GPIOH_CLK_ENABLE();
     __HAL_RCC_TIM2_CLK_ENABLE();
 
-    /* 2. LED pin */
+    /* El pin del LED se configura como salida digital normal. */
     gpio.Pin   = HB_LED_PIN;
     gpio.Mode  = GPIO_MODE_OUTPUT_PP;
     gpio.Pull  = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(HB_LED_PORT, &gpio);
 
-    /* 3. Timer registers */
+    /* TIM2 cuenta a 10 kHz; con ese valor es sencillo convertir milisegundos a cuentas. */
     hb_period_ms = toggle_ms;
     htim_hb.Instance               = HB_TIM;
     htim_hb.Init.Prescaler         = (hb_timer_clock_hz() / HB_TICK_HZ) - 1U;
@@ -49,7 +50,7 @@ void heartbeat_init(uint32_t toggle_ms)
         Error_Handler();
     }
 
-    /* 4. Interrupt: NVIC first, then start the timer with its update interrupt */
+    /* Habilitamos la interrupción de TIM2 antes de arrancar el temporizador. */
     HAL_NVIC_SetPriority(TIM2_IRQn, 3, 0);
     HAL_NVIC_EnableIRQ(TIM2_IRQn);
     if (HAL_TIM_Base_Start_IT(&htim_hb) != HAL_OK) {
@@ -60,7 +61,8 @@ void heartbeat_init(uint32_t toggle_ms)
 bool heartbeat_set_period(uint32_t toggle_ms)
 {
     if ((toggle_ms < HEARTBEAT_MIN_MS) || (toggle_ms > HEARTBEAT_MAX_MS)) {
-        return false;                  /* reject: the heartbeat must stay visible */
+        /* Evitamos periodos demasiado rápidos o lentos para que el LED siga siendo visible. */
+        return false;
     }
     hb_period_ms = toggle_ms;
     __HAL_TIM_SET_AUTORELOAD(&htim_hb, (toggle_ms * (HB_TICK_HZ / 1000U)) - 1U);
@@ -72,7 +74,7 @@ uint32_t heartbeat_get_period(void)
     return hb_period_ms;
 }
 
-/* ---- Interrupt handler and HAL callback (weak functions overridden here) ---- */
+/* Esta rutina recibe la interrupción física de TIM2 y la entrega a la HAL. */
 void TIM2_IRQHandler(void)
 {
     HAL_TIM_IRQHandler(&htim_hb);
@@ -81,6 +83,7 @@ void TIM2_IRQHandler(void)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == HB_TIM) {
+        /* Cada desbordamiento del temporizador invierte el estado actual del LED. */
         HAL_GPIO_TogglePin(HB_LED_PORT, HB_LED_PIN);
     }
 }

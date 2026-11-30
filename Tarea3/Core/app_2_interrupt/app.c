@@ -1,4 +1,4 @@
-/* Core/app_2_interrupt/app.c – Stage 2: interrupt reception and line assembly */
+/* Etapa UART por interrupciones: cada byte llega en segundo plano y se arma una línea de comando. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,14 +9,14 @@
 #include "commands.h"
 
 #define TX_TIMEOUT_MS   100U
-#define RX_RING_SIZE    64U     /* must be a power of two */
-#define LINE_MAX_LEN    63U     /* longest command line, without the '\0' */
+#define RX_RING_SIZE    64U     /* Potencia de dos para volver al inicio del buffer mediante una máscara. */
+#define LINE_MAX_LEN    63U     /* Máximo de caracteres antes del terminador de cadena. */
 
 static UART_HandleTypeDef huart2;
-static uint8_t rx_byte;                     /* the HAL stores each received byte here */
+static uint8_t rx_byte;                     /* La HAL coloca aquí el último byte recibido. */
 static uint8_t rx_ring[RX_RING_SIZE];
-static volatile uint16_t rx_head = 0U;      /* written only by the interrupt */
-static volatile uint16_t rx_tail = 0U;      /* written only by app_loop() */
+static volatile uint16_t rx_head = 0U;      /* La interrupción avanza esta posición al guardar datos. */
+static volatile uint16_t rx_tail = 0U;      /* El ciclo principal avanza esta posición al consumirlos. */
 static volatile uint32_t rx_error_count = 0U;
 static volatile uint32_t rx_last_error = 0U;
 
@@ -32,8 +32,7 @@ static bool rx_ring_get(uint8_t *byte_to_get);
 static void line_add_byte(uint8_t new_byte);
 static void line_execute(void);
 
-/* Runs once at start-up, after the clock and the heartbeat.
-   Configures USART2, prints the banner and starts the first reception. */
+/* Prepara USART2, muestra el mensaje inicial y deja solicitada la primera recepción. */
 void app_init(void)
 {
     uart2_init();
@@ -41,20 +40,19 @@ void app_init(void)
     uart2_start_rx();
 }
 
-/* Runs forever, called from main(). Takes out every byte the interrupt
-   stored in the ring and feeds it to the line assembler, then reports errors. */
+/* Vacía los bytes guardados por la interrupción y los usa para formar comandos completos. */
 void app_loop(void)
 {
     static uint32_t reported_errors = 0U;
     uint8_t byte_aux;
     char msg[64];
 
-    /* 1. Hand every byte to the line instead of printing it */
+    /* Cada byte se interpreta como parte de la línea que escribe el usuario. */
     while (rx_ring_get(&byte_aux)) {
         line_add_byte(byte_aux);
     }
 
-    /* 2. Report reception errors seen by the interrupt */
+    /* Los errores se detectan en la interrupción, pero se muestran fuera de ella. */
     if (rx_error_count != reported_errors) {
         reported_errors = rx_error_count;
         (void)snprintf(msg, sizeof msg, "\r\n[uart error 0x%02lX, reception restarted]\r\n",
@@ -63,7 +61,7 @@ void app_loop(void)
     }
 }
 
-/* ---- Interrupt side ---------------------------------------------------- */
+/* Estas funciones se ejecutan automáticamente cuando USART2 tiene un evento. */
 
 void USART2_IRQHandler(void)
 {
@@ -74,7 +72,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART2) {
         rx_ring_put(rx_byte);
-        uart2_start_rx();           /* ask the HAL for the next byte */
+        uart2_start_rx();
     }
 }
 
@@ -83,21 +81,21 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     if (huart->Instance == USART2) {
         rx_last_error = HAL_UART_GetError(huart);
         rx_error_count++;
-        uart2_start_rx();           /* an overrun stops reception: start it again */
+        uart2_start_rx();
     }
 }
 
-/* ---- Private functions ------------------------------------------------- */
+/* Funciones internas que organizan la configuración y el manejo de los buffers. */
 
 static void uart2_init(void)
 {
     GPIO_InitTypeDef gpio = {0};
 
-    /* 1. Clocks: USART2 (on APB1) and GPIOA (its pins) */
+    /* Activamos el reloj de USART2 y el del puerto que contiene sus pines. */
     __HAL_RCC_USART2_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
 
-    /* 2. Pins: PA2 = TX, PA3 = RX, both handed to USART2 through AF7 */
+    /* PA2 transmite y PA3 recibe; AF7 conecta ambos pines con USART2. */
     gpio.Pin       = GPIO_PIN_2 | GPIO_PIN_3;
     gpio.Mode      = GPIO_MODE_AF_PP;
     gpio.Pull      = GPIO_PULLUP;
@@ -105,7 +103,7 @@ static void uart2_init(void)
     gpio.Alternate = GPIO_AF7_USART2;
     HAL_GPIO_Init(GPIOA, &gpio);
 
-    /* 3. Peripheral: 115200 baud, 8N1, transmit and receive, no flow control */
+    /* La comunicación usa 115200 baudios, 8 bits, sin paridad, un bit de parada y sin control de flujo. */
     huart2.Instance          = USART2;
     huart2.Init.BaudRate     = 115200U;
     huart2.Init.WordLength   = UART_WORDLENGTH_8B;
@@ -118,7 +116,7 @@ static void uart2_init(void)
         Error_Handler();
     }
 
-    /* 4. NVIC: accept USART2 requests, above the heartbeat's priority */
+    /* NVIC permite atender la llegada de bytes con prioridad mayor que el parpadeo. */
     HAL_NVIC_SetPriority(USART2_IRQn, 2, 0);
     HAL_NVIC_EnableIRQ(USART2_IRQn);
 }
@@ -154,33 +152,32 @@ static bool rx_ring_get(uint8_t *byte_to_get)
     return true;
 }
 
-/* Adds one received byte to the line being typed, and echoes it.
-   Enter (\r, \n or \r\n) ends the line and runs line_execute(). */
+/* Agrega el byte a la línea actual y lo devuelve al monitor para que el usuario vea lo que escribió. */
 static void line_add_byte(uint8_t new_byte)
 {
     static uint8_t previous_byte = 0U;
 
     if ((new_byte == '\n') && (previous_byte == '\r')) {
         previous_byte = new_byte;
-        return;                     /* second half of "\r\n": already handled */
+        return;
     }
     previous_byte = new_byte;
 
-    if ((new_byte == '\r') || (new_byte == '\n')) {     /* end of line */
+    if ((new_byte == '\r') || (new_byte == '\n')) {
         uart2_send_text("\r\n");
         line_execute();
         uart2_send_text("> ");
     } else if (line_len < LINE_MAX_LEN) {
         line[line_len] = (char)new_byte;
         line_len++;
-        (void)HAL_UART_Transmit(&huart2, &new_byte, 1U, TX_TIMEOUT_MS);  /* echo it */
+        (void)HAL_UART_Transmit(&huart2, &new_byte, 1U, TX_TIMEOUT_MS);
     } else {
-        line_too_long = true;       /* keep reading, but reject the line */
+        /* Seguimos leyendo para mantener sincronía, pero esta orden ya no será válida. */
+        line_too_long = true;
     }
 }
 
-/* Uses the finished line, then empties it for the next one.
-   For now it only prints the line back; Checkpoint 2.D adds the commands. */
+/* Convierte la línea terminada en una cadena, la analiza y ejecuta el comando correspondiente. */
 static void line_execute(void)
 {
     cmd_t cmd;
@@ -189,8 +186,8 @@ static void line_execute(void)
     if (line_too_long) {
         uart2_send_text("error: line too long\r\n");
     } else {
-        line[line_len] = '\0';          /* the C string contract */
-        if (cmd_parse(line, &cmd)) {    /* false for an empty line */
+        line[line_len] = '\0';
+        if (cmd_parse(line, &cmd)) {
             commands_execute(&cmd, reply, sizeof reply);
             uart2_send_text(reply);
             uart2_send_text("\r\n");

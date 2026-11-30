@@ -1,4 +1,4 @@
-/* Core/common/commands.c - what each command does; no UART code in this file */
+/* Implementación de los comandos. Este archivo prepara respuestas, pero no transmite por UART directamente. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "stm32f4xx_hal.h"
@@ -10,8 +10,7 @@ static void cmd_blink(const cmd_t *cmd, char *reply, size_t size);
 static void cmd_echo(const cmd_t *cmd, char *reply, size_t size);
 static void cmd_pwm(const cmd_t *cmd, char *reply, size_t size);
 
-/* Runs one parsed command and writes its answer into reply (one line).
-   The enum + switch makes every call direct: no function pointers. */
+/* Ejecuta la orden ya analizada y deja una respuesta lista para enviar por el puerto serial. */
 void commands_execute(const cmd_t *cmd, char *reply, size_t size)
 {
     if (cmd->too_many_args) {
@@ -42,8 +41,7 @@ void commands_execute(const cmd_t *cmd, char *reply, size_t size)
     }
 }
 
-/* "blink <ms>": checks that the argument is a whole number in the allowed
-   range, then changes the heartbeat's period. */
+/* Cambia el intervalo del LED. Se valida que exista un argumento y que sea un número completo. */
 static void cmd_blink(const cmd_t *cmd, char *reply, size_t size)
 {
     char *end = NULL;
@@ -64,27 +62,25 @@ static void cmd_blink(const cmd_t *cmd, char *reply, size_t size)
     }
 }
 
-/* "echo <text>": copies the arguments back, separated by one space.
-   Stops early if reply is full; the text always ends in '\0'. */
+/* Reconstruye los argumentos en una sola respuesta, dejando un espacio entre cada palabra. */
 static void cmd_echo(const cmd_t *cmd, char *reply, size_t size)
 {
-    size_t used = 0U;               /* characters already in reply */
+    size_t used = 0U;
 
-    reply[0] = '\0';                /* no arguments: an empty answer */
+    /* Inicializamos la cadena para que también sea válida si no llegaron argumentos. */
+    reply[0] = '\0';
     for (uint8_t i = 0U; i < cmd->argc; i++) {
-        /* at the first free place: a space (except before word 1), then the word */
+        /* snprintf escribe desde el primer espacio libre y no deja que la respuesta pase su tamaño. */
         int written = snprintf(&reply[used], size - used, "%s%s",
                                (i == 0U) ? "" : " ", cmd->argv[i]);
-        /* snprintf returns how many characters it handled, without the '\0'.
-           Negative = error; equal or larger than the room left = cut: stop here */
+        /* Si no cupo toda la palabra o ocurrió un error, se evita seguir escribiendo fuera del arreglo. */
         if ((written < 0) || ((size_t)written >= (size - used))) {
             break;
         }
-        used += (size_t)written;    /* the next word goes right after this one */
+        used += (size_t)written;
     }
 }
-/* "pwm <percent>": checks that the argument is a whole number from 0 to 100,
-   then changes the duty cycle of the PWM output. */
+/* Ajusta el ciclo útil de PWM. El valor representa el porcentaje de tiempo que la señal permanece en alto. */
 static void cmd_pwm(const cmd_t *cmd, char *reply, size_t size)
 {
     char *end = NULL;

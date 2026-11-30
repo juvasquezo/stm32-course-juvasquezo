@@ -1,4 +1,4 @@
-/* Core/app_4_pingpong/app.c — Stage 4: ping-pong reception, DMA transmission, commands */
+/* Prueba de recepción por DMA con dos buffers alternados y transmisión por DMA. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -6,29 +6,29 @@
 #include "app.h"
 #include "system.h"
 
-#define RX_BLOCK_SIZE   32U     /* small on purpose: long bursts still split in two */
+#define RX_BLOCK_SIZE   32U     /* Un tamaño pequeño permite observar bloques completos con facilidad. */
 #define TX_BUF_SIZE     256U
 
 typedef struct {
-    uint8_t data[RX_BLOCK_SIZE];    /* the DMA writes the received bytes here */
-    volatile uint16_t size;         /* bytes received; valid when ready is true */
-    volatile bool ready;            /* true: the block belongs to app_loop() */
+    uint8_t data[RX_BLOCK_SIZE];    /* DMA almacena aquí los bytes recibidos. */
+    volatile uint16_t size;         /* Cantidad válida de datos cuando ready está activo. */
+    volatile bool ready;            /* Indica que el ciclo principal ya puede leer este bloque. */
 } rx_block_t;
 
 static UART_HandleTypeDef huart2;
-static DMA_HandleTypeDef hdma_usart2_rx;    /* static: the HAL keeps a pointer to it */
-static DMA_HandleTypeDef hdma_usart2_tx;    /* static: the HAL keeps a pointer to it */
-static rx_block_t rx_block[2];              /* the two blocks: A (0) and B (1) */
-static volatile uint8_t rx_dma_index = 0U;  /* the block the DMA is filling now */
-static volatile bool rx_paused = false;     /* both blocks were busy: no reception */
+static DMA_HandleTypeDef hdma_usart2_rx;
+static DMA_HandleTypeDef hdma_usart2_tx;
+static rx_block_t rx_block[2];              /* Mientras se lee uno, DMA puede llenar el otro. */
+static volatile uint8_t rx_dma_index = 0U;  /* Buffer que DMA está usando en este instante. */
+static volatile bool rx_paused = false;     /* Ambos buffers estaban ocupados y la recepción se pausó. */
 static volatile uint32_t rx_pause_count = 0U;
 static volatile uint32_t rx_error_count = 0U;
 static volatile uint32_t rx_last_error = 0U;
 
-static uint8_t tx_fill[TX_BUF_SIZE];        /* app_loop() adds text here */
+static uint8_t tx_fill[TX_BUF_SIZE];        /* Mensajes pendientes para transmitir. */
 static uint16_t tx_fill_len = 0U;
-static uint8_t tx_dma_buf[TX_BUF_SIZE];     /* the DMA reads from here while it sends */
-static volatile bool tx_busy = false;       /* true while the DMA is sending */
+static uint8_t tx_dma_buf[TX_BUF_SIZE];     /* Copia estable que lee DMA durante la transmisión. */
+static volatile bool tx_busy = false;       /* Evita comenzar otro envío mientras DMA sigue ocupado. */
 
 static void uart2_init(void);
 static void uart2_start_rx(void);
@@ -37,8 +37,7 @@ static void uart2_send_text(const char *text);
 static void uart2_flush(void);
 static void print_block(uint8_t block_index);
 
-/* Runs once at start-up, after the clock and the heartbeat.
-   Configures USART2 and its DMA, prints the banner, starts the first reception. */
+/* Prepara UART y DMA, informa que inició la etapa y espera el primer bloque. */
 void app_init(void)
 {
     uart2_init();
@@ -46,8 +45,7 @@ void app_init(void)
     uart2_start_rx();
 }
 
-/* Runs forever, called from main(). Uses the next block once the DMA has
-   finished it, gives it back, and restarts the reception if it was paused. */
+/* Consume los bloques que DMA terminó y permite que vuelvan a utilizarse para recibir. */
 void app_loop(void)
 {
     static uint8_t read_index = 0U;
@@ -55,26 +53,27 @@ void app_loop(void)
     static uint32_t reported_pauses = 0U;
     char msg[64];
 
-    /* 1. Use the next block, if the DMA has finished it */
+    /* Si un bloque está listo, se muestra antes de liberarlo. */
     if (rx_block[read_index].ready) {
         bool restart_aux;
 
         print_block(read_index);
 
-        __disable_irq();                /* give the block back */
+        /* Evitamos que una interrupción modifique este estado durante la entrega del buffer. */
+        __disable_irq();
         rx_block[read_index].ready = false;
         restart_aux = rx_paused;
         rx_paused = false;
         __enable_irq();
 
         if (restart_aux) {
-            rx_dma_index = read_index;  /* the reception waited for this block */
+            rx_dma_index = read_index;
             uart2_start_rx();
         }
-        read_index = (uint8_t)(1U - read_index); /* blocks are used in turn: A, B, A... */
+        read_index = (uint8_t)(1U - read_index);
     }
 
-    /* 2. Report what the interrupts saw */
+    /* Mostramos fuera de la interrupción los errores y las pausas registradas. */
     if (rx_error_count != reported_errors) {
         reported_errors = rx_error_count;
         (void)snprintf(msg, sizeof msg, "\r\n[uart error 0x%02lX, reception restarted]\r\n",
@@ -86,26 +85,25 @@ void app_loop(void)
         uart2_send_text("\r\n[reception paused: both blocks busy, data lost]\r\n");
     }
 
-    /* 3. Start sending the text that is waiting */
+    /* Si el transmisor queda libre, se inicia el envío de los textos acumulados. */
     uart2_flush();
 }
 
-/* ---- Interrupt side ---------------------------------------------------- */
+/* Rutinas ejecutadas por los eventos de USART2 y de los dos streams DMA. */
 
-/* Interrupt handler of USART2: the IDLE line and reception errors arrive here. */
+/* USART2 notifica inactividad de línea y errores de comunicación. */
 void USART2_IRQHandler(void)
 {
     HAL_UART_IRQHandler(&huart2);
 }
 
-/* Interrupt handler of DMA1 stream 5: "buffer full" (TC) and DMA errors arrive here.
-   Without it, the HAL never learns that the DMA has finished. */
+/* Stream5 entrega a la HAL los eventos de DMA usados para recibir. */
 void DMA1_Stream5_IRQHandler(void)
 {
     HAL_DMA_IRQHandler(&hdma_usart2_rx);
 }
 
-/* Interrupt handler of DMA1 stream 6: the TX stream reports its progress here. */
+/* Stream6 entrega a la HAL los eventos de DMA usados para transmitir. */
 void DMA1_Stream6_IRQHandler(void)
 {
     HAL_DMA_IRQHandler(&hdma_usart2_tx);

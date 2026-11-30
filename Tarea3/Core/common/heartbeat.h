@@ -1,4 +1,4 @@
-/* Core/common/heartbeat.h */
+/* Funciones para controlar el LED que indica que el programa sigue funcionando. */
 #ifndef HEARTBEAT_H
 #define HEARTBEAT_H
 
@@ -8,8 +8,10 @@
 #define HEARTBEAT_MIN_MS    50U
 #define HEARTBEAT_MAX_MS  5000U
 
+/* Inicializa el temporizador y hace que el LED cambie de estado cada toggle_ms. */
 void     heartbeat_init(uint32_t toggle_ms);
-bool     heartbeat_set_period(uint32_t toggle_ms);  /* used by the "blink" command in Stage 2 */
+/* Cambia el periodo del parpadeo; devuelve false si el valor no es seguro. */
+bool     heartbeat_set_period(uint32_t toggle_ms);
 uint32_t heartbeat_get_period(void);
 
 #endif

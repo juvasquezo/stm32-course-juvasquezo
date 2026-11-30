@@ -1,12 +1,14 @@
-/* Core/common/pwm.h — one PWM output: TIM3 channel 1 on PA6 (Arduino D12), 1 kHz */
+/* Control de una señal PWM de 1 kHz generada por TIM3 en el pin PA6. */
 #ifndef PWM_H
 #define PWM_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
-void     pwm_init(void);                     /* starts the output at 0 % */
-bool     pwm_set_duty(uint32_t percent);     /* 0..100; false if not started */
+/* Prepara el temporizador PWM y comienza con una señal de 0 %. */
+void     pwm_init(void);
+/* Ajusta el tiempo que la señal permanece en alto, entre 0 y 100 %. */
+bool     pwm_set_duty(uint32_t percent);
 uint32_t pwm_get_duty(void);
 
 #endif
