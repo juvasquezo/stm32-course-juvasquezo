@@ -1,10 +1,10 @@
 {
-  "name": "Tarea3",
+  "name": "Parcial_Taller_V",
   "configurations": [
     {
       "name": "Debug",
       "type": "Executable",
-      "output_filename": "Tarea3",
+      "output_filename": "Parcial_Taller_V",
       "mcu": "STM32F411RET6",
       "board": "NUCLEO-F411RE",
       "toolchain_type": "GCC",
@@ -98,7 +98,7 @@
           "type": "cpp_linker",
           "flags": [
             "-Tstm32f411xe_flash.ld",
-            "-Wl,-Map=Tarea3.map",
+            "-Wl,-Map=Parcial_Taller_V.map",
             "-u",
             "_printf_float",
             "--specs=nosys.specs",
@@ -117,7 +117,7 @@
     {
       "name": "Release",
       "type": "Executable",
-      "output_filename": "Tarea3",
+      "output_filename": "Parcial_Taller_V",
       "mcu": "STM32F411RET6",
       "board": "NUCLEO-F411RE",
       "toolchain_type": "GCC",
@@ -202,7 +202,7 @@
           "type": "cpp_linker",
           "flags": [
             "-Tstm32f411xe_flash.ld",
-            "-Wl,-Map=Tarea3.map",
+            "-Wl,-Map=Parcial_Taller_V.map",
             "-u",
             "_printf_float",
             "--specs=nosys.specs",
@@ -220,7 +220,7 @@
     }
   ],
   "source_ide": "Empty",
-  "path": "/tmp/stm32cube_for_vscode_empty_project_0rnXku",
+  "path": "/tmp/stm32cube_for_vscode_empty_project_AOT2jq",
   "languages": [
     "CPP",
     "C"
