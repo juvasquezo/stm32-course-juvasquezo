@@ -1,4 +1,4 @@
-/* El heartbeat usa TIM11 para cambiar periódicamente el estado del LED de estado (PH1).
+/* El heartbeat usa TIM11 para cambiar periódicamente el estado del LED de la Black Pill (PC13).
    La interrupción solo levanta blink_flag; la máquina de estados es la que invierte el LED. */
 #include "stm32f411xe.h"
 #include "stm32f4xx_hal.h"
@@ -7,8 +7,8 @@
 
 #define HB_TIM       TIM11
 #define HB_TICK_HZ   10000U
-#define HB_LED_PORT  GPIOH
-#define HB_LED_PIN   GPIO_PIN_1
+#define HB_LED_PORT  GPIOC      /* LED azul de la Black Pill, se enciende con 0. */
+#define HB_LED_PIN   GPIO_PIN_13
 
 /* Este manejador guarda la configuración de TIM11 solo para este módulo. */
 static TIM_HandleTypeDef htim_hb;
@@ -30,7 +30,7 @@ void heartbeat_init(uint32_t toggle_ms)
     GPIO_InitTypeDef gpio = {0};
 
     /* Activamos los relojes del puerto donde está el LED y del temporizador TIM11. */
-    __HAL_RCC_GPIOH_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_TIM11_CLK_ENABLE();
 
     /* El pin del LED se configura como salida digital normal. */

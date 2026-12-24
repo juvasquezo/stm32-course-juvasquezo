@@ -10,20 +10,26 @@
 typedef enum {
     CMD_HELP,
     CMD_INFO,
-    CMD_MCOSRC,     /* Fuente del MCO1: HSI, LSE o PLL. */
-    CMD_MCODIV,     /* Prescaler del MCO1: 1 a 5. */
-    CMD_TIME,       /* Lee la hora del RTC. */
-    CMD_SETTIME,    /* Ajusta la hora del RTC. */
-    CMD_DATE,       /* Lee la fecha del RTC. */
-    CMD_SETDATE,    /* Ajusta la fecha del RTC. */
-    CMD_ACAP,       /* Captura 512 muestras del acelerómetro. */
-    CMD_ADUMP,      /* Imprime las 512 muestras capturadas. */
-    CMD_AREAD,      /* Muestra la última lectura del acelerómetro. */
-    CMD_LED,        /* Modo de la tira: auto, manual u off. */
-    CMD_LEDCOLOR,   /* Color fijo para el modo manual. */
-    CMD_LEDBRIGHT,  /* Brillo máximo de la tira. */
-    CMD_SCREEN,     /* Pantalla de la OLED: 1 a 4. */
-    CMD_ASTREAM,    /* Envía el acelerómetro en vivo por UART. */
+    CMD_M,          /* Velocidad de los dos motores en %. */
+    CMD_STOP,       /* Rueda libre. */
+    CMD_BRAKE,      /* Freno. */
+    CMD_ENC,        /* Cuentas acumuladas de los encoders. */
+    CMD_SPEED,      /* Velocidad de cada rueda. */
+    CMD_STREAM,     /* Velocidad en vivo cada 100 ms. */
+    CMD_TEST,       /* Secuencia automática de prueba. */
+    CMD_INV,        /* Invierte el sentido de un motor. */
+    CMD_BLINK,      /* Periodo del LED de estado. */
+    CMD_SERVO,      /* Ángulo de la dirección. */
+    CMD_SERVOUS,    /* Pulso del servo en microsegundos. */
+    CMD_VBAT,       /* Voltaje de la batería. */
+    CMD_NRF,        /* Prueba del radio nRF24L01. */
+    CMD_IMU,        /* Lectura del MPU-6050. */
+    CMD_V,          /* Velocidad de las ruedas en cuentas/s con el control PI. */
+    CMD_PI,         /* Ganancias y activación del control PI. */
+    CMD_ODOM,       /* Posición, rumbo y ruta (odometría). */
+    CMD_STATUS,     /* Estado completo del carro. */
+    CMD_HOME,       /* Volver al punto de partida por la ruta guardada. */
+    CMD_CENTER,     /* Pulso del servo con las ruedas rectas (ajuste en vivo). */
     CMD_UNKNOWN
 } cmd_id_t;
 

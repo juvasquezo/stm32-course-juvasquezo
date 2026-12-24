@@ -7,7 +7,5 @@
 void app_init(void);
 /* Se llama repetidamente dentro del ciclo principal del programa. */
 void app_loop(void);
-/* Comienza a imprimir por UART los 512 datos capturados del acelerómetro (comando adump). */
-void app_dump_start(void);
 
 #endif

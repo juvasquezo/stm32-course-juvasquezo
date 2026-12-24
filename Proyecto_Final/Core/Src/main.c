@@ -1,5 +1,6 @@
 /* Punto de entrada del programa. Aquí se inicia el hardware común antes de ejecutar la aplicación.
-   El main de prueba de la OLED y el RTC quedó guardado en pruebas/main_prueba_oled_rtc.c. */
+   Esta versión es la prueba del carro por monitor serial (Black Pill): motores, servo, batería y radio.
+   El main del parcial quedó en pruebas/main_parcial.c y el blink de prueba en pruebas/main_prueba_blink.c. */
 #include "stm32f4xx_hal.h"
 #include "system.h"
 #include "heartbeat.h"
@@ -10,13 +11,13 @@ int main(void)
     /* Prepara la HAL: configura SysTick y deja disponibles sus funciones básicas. */
     HAL_Init();
 
-    /* HSI + PLL = 100 MHz para el núcleo, enciende el LSE y activa MCO1 en PA8. */
+    /* HSE 25 MHz + PLL = 100 MHz para el núcleo. */
     SystemClock_Config();
 
-    /* TIM11 interrumpe cada 250 ms; la máquina de estados invierte el LED de estado (PH1). */
+    /* TIM11 interrumpe cada 250 ms; la máquina de estados invierte el LED de estado (PC13). */
     heartbeat_init(250U);
 
-    /* UART con DMA, buses I2C, RTC, OLED, acelerómetro, tira LED y base de tiempo TIM10. */
+    /* UART con DMA, motores (TIM1), encoders (TIM3/TIM4), servo (TIM2), ADC, nRF24 (SPI2) y TIM10. */
     app_init();
 
     /* El programa embebido no termina: cada vuelta ejecuta un paso de la máquina de estados. */

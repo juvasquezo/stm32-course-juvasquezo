@@ -1,40 +1,33 @@
-/* Aplicación principal organizada como máquina de estados, con la misma estructura de la Tarea 2:
+/* Aplicación de prueba del carro (motores, servo, batería y radio), con la misma estructura de la Tarea 2 y del parcial:
    las interrupciones solo levantan banderas, get_next_event() revisa las banderas en orden de
    prioridad y la máquina de estados pasa al estado que atiende cada evento. Al terminar su acción,
    todos los estados vuelven a IDLE.
 
-   La comunicación UART es la de la tarea 3 (recepción ping-pong con DMA y transmisión con DMA).
+   La comunicación UART es la del parcial (recepción ping-pong con DMA y transmisión con DMA).
 
    INTERRUPCIONES (qué bandera levanta cada una)
    - TIM11 (250 ms, heartbeat.c) ......... blink_flag          -> EV_BLINK
-   - TIM10 (10 ms, tick.c) ............... led_flag (20 ms)    -> EV_LED
-                                           display_flag (200 ms) -> EV_DISPLAY
-                                           rate_flag (1 s)     -> EV_RATE
+   - TIM10 (10 ms, tick.c) ............... drive_flag (100 ms) -> EV_DRIVE
    - USART2 IDLE / DMA1 Stream5 .......... rx_block[i].ready   -> EV_UART_RX
    - DMA1 Stream6 (fin de transmisión) ... tx_busy = false     -> permite EV_UART_TX
    - Errores de UART ..................... rx_error_count      -> EV_UART_ERROR
-   - EXTI2 (INT del MPU, PD2, 1 kHz) ..... inicia la lectura I2C2 por DMA
-   - DMA1 Stream2 (lectura del MPU) ...... guarda la muestra; capture_done_flag -> EV_CAPTURE_DONE
-   - DMA2 Stream4 (fin de trama WS2812) .. libera el buffer de la tira
+   - EXTI4 (IRQ del nRF24 en PA4) ........ radio_flag          -> EV_RADIO
+     (los paquetes de manejo del control, cada 20 ms, mueven motores y servo en el estado RADIO)
+   TIM1 (PWM de los motores), TIM2 (servo), TIM3 y TIM4 (encoders), ADC1, SPI2 e I2C1 no usan interrupciones.
 
    MÁQUINA DE ESTADOS
-     IDLE          : espera un evento sin bloquear (get_next_event)
-     UART_RX       : procesa un bloque recibido y ejecuta los comandos completos (EV_UART_RX)
-     UART_ERROR    : informa errores o pausas de la recepción (EV_UART_ERROR)
-     CAPTURE_DONE  : avisa que terminó la captura de 512 muestras (EV_CAPTURE_DONE)
-     LED_UPDATE    : calcula y envía el color de la tira (EV_LED)
-     UART_TX       : arranca el DMA con las respuestas pendientes (EV_UART_TX)
-     DUMP          : agrega más líneas del comando adump a la cola de transmisión (EV_DUMP)
-     STREAM        : envía las muestras en vivo del comando astream (EV_STREAM)
-     OLED_PAGE     : envía una página de la pantalla (EV_OLED_PAGE)
-     DISPLAY_DRAW  : dibuja la pantalla en memoria (EV_DISPLAY, cada 200 ms) y lee el RTC cada 600 ms
-     RATE          : mide la frecuencia real de muestreo del MPU (EV_RATE)
-     BLINK         : invierte el LED de estado (EV_BLINK)
-     ERROR         : estado inválido, se recupera hacia IDLE */
+     IDLE        : espera un evento sin bloquear (get_next_event)
+     UART_RX     : procesa un bloque recibido y ejecuta los comandos completos (EV_UART_RX)
+     UART_ERROR  : informa errores o pausas de la recepción (EV_UART_ERROR)
+     RADIO       : lee lo que llegó del control y carga las respuestas en los ACK (EV_RADIO)
+     DRIVE       : lee encoders, revisa el failsafe, avanza la prueba y el stream (EV_DRIVE)
+     UART_TX     : arranca el DMA con las respuestas pendientes (EV_UART_TX)
+     BLINK       : invierte el LED de estado (EV_BLINK)
+     ERROR       : estado inválido, se recupera hacia IDLE */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <math.h>
+#include <stdlib.h>
 #include "stm32f4xx_hal.h"
 #include "app.h"
 #include "system.h"
@@ -42,31 +35,31 @@
 #include "commands.h"
 #include "heartbeat.h"
 #include "tick.h"
-#include "mco.h"
-#include "i2c_bus.h"
-#include "rtc.h"
-#include "mpu6050.h"
-#include "ws2812.h"
-#include "display.h"
+#include "motor.h"
+#include "encoder.h"
+#include "drive.h"
+#include "servo.h"
+#include "vbat.h"
+#include "nrf24.h"
+#include "imu.h"
+#include "radio.h"
+#include "odom.h"
+#include "nav.h"
 
 #define RX_BLOCK_SIZE   32U     /* DMA termina la recepción al llenar estos 32 bytes o al detectar inactividad. */
 #define TX_BUF_SIZE     2048U   /* Máximo de bytes que se agrupan antes de iniciar una transmisión DMA. */
-#define REPLY_SIZE      1024U   /* La respuesta más larga es la del comando help. */
-#define DUMP_LINE_MAX   32U     /* Tamaño de una línea "n,x,y,z" del comando adump. */
+#define REPLY_SIZE      1536U   /* La respuesta más larga es la del comando help. */
+#define DRIVE_TEXT_SIZE 256U    /* Mensajes del failsafe, de la prueba y del stream. */
+#define NAV_CANCEL_PCT  40      /* % de joystick que cancela el regreso a home. */
 #define LINE_MAX_LEN    63U     /* Máxima cantidad de caracteres aceptados antes del terminador de cadena. */
 
 typedef enum {
     STATE_IDLE,             /* Reposo: espera un evento sin bloquear */
     STATE_UART_RX,
     STATE_UART_ERROR,
-    STATE_CAPTURE_DONE,
-    STATE_LED_UPDATE,
+    STATE_RADIO,
+    STATE_DRIVE,
     STATE_UART_TX,
-    STATE_DUMP,
-    STATE_STREAM,
-    STATE_OLED_PAGE,
-    STATE_DISPLAY_DRAW,
-    STATE_RATE,
     STATE_BLINK,
     STATE_ERROR,            /* Estado inválido: se recupera hacia STATE_IDLE */
     NUM_STATES              /* Centinela: cantidad de estados, valida el rango */
@@ -76,14 +69,9 @@ typedef enum {
     EV_NONE,
     EV_UART_RX,
     EV_UART_ERROR,
-    EV_CAPTURE_DONE,
-    EV_LED,
+    EV_RADIO,
+    EV_DRIVE,
     EV_UART_TX,
-    EV_DUMP,
-    EV_STREAM,
-    EV_OLED_PAGE,
-    EV_DISPLAY,
-    EV_RATE,
     EV_BLINK
 } Event_t;
 
@@ -111,9 +99,6 @@ static uint16_t tx_fill_len = 0U;
 static uint8_t tx_dma_buf[TX_BUF_SIZE];     /* Buffer que DMA lee mientras transmite; no debe cambiar durante el envío. */
 static volatile bool tx_busy = false;       /* Evita iniciar una segunda transmisión mientras la primera sigue activa. */
 
-static bool dump_active = false;            /* El comando adump está imprimiendo los datos. */
-static uint16_t dump_index = 0U;            /* Siguiente muestra que se va a imprimir. */
-
 static char line[LINE_MAX_LEN + 1U];
 static uint16_t line_len = 0U;
 static bool line_too_long = false;
@@ -128,31 +113,44 @@ static void uart2_start_rx(void);
 static void uart2_send_bytes(const uint8_t *data, uint16_t length);
 static void uart2_send_text(const char *text);
 static void uart2_flush(void);
-static uint16_t uart2_tx_free(void);
 static void uart_rx_process(void);
 static void uart_report_errors(void);
-static void dump_lines(void);
-static void stream_lines(void);
+static void drive_task(void);
+static void radio_task(void);
+static void send_telemetry(void);
 static void report_status(bool ok, const char *name);
 static void line_add_byte(uint8_t new_byte);
 static void line_execute(void);
 
-/* Se ejecuta una vez al arrancar. Prepara UART, buses I2C, sensores, pantalla, tira LED y la base de tiempo. */
+/* Se ejecuta una vez al arrancar. Prepara UART, motores, encoders, servo, ADC, radio, MPU y la base de tiempo. */
 void app_init(void)
 {
     /* La UART debe estar lista antes de escribir el mensaje inicial o configurar sus canales DMA. */
     uart2_init();
-    uart2_send_text("\r\nTaller V exam: accelerometer + OLED + WS2812 (type help)\r\n");
+    uart2_send_text("\r\nFinal project: car (type help)\r\n");
 
-    mco_init();                                /* MCO1 en PA8: PLL / 4 = 25 MHz. */
-    i2c_bus_init();                            /* I2C1 a 100 kHz e I2C2 a 400 kHz. */
-    report_status(rtc_init(), "rtc ds1307");
-    report_status(display_init(), "oled sh1106");
-    report_status(mpu6050_init(), "mpu6050");
-    ws2812_init();                             /* La tira arranca en modo auto. */
-    tick_init();                               /* TIM10: banderas de 20 ms, 200 ms y 1 s. */
+    motor_init();       /* TIM1 PWM 20 kHz en PA8..PA11, STBY en PB12. Motores quietos. */
+    encoder_init();     /* TIM3 (PA6/PA7) y TIM4 (PB6/PB7) en modo encoder. */
+    servo_init();       /* TIM2 PWM 50 Hz en PA15, arranca centrado. */
+    vbat_init();        /* ADC1 canal 5 en PA5. */
+    tick_init();        /* TIM10: bandera de 100 ms. */
 
-    uart2_send_text("> ");
+    {
+        char msg[64];
+        uint32_t mv = vbat_read_mv();
+
+        bool nrf_ok = nrf24_init();
+
+        report_status(nrf_ok, "nrf24l01");
+        if (nrf_ok) {
+            radio_init();   /* Receptor en el canal 76, interrupción en PA4. */
+        }
+        report_status(imu_init(), "mpu6050 (i2c1 pb8/pb9)");
+        odom_reset();   /* Posición (0, 0) y rumbo 0 donde se encienda el carro. */
+        (void)snprintf(msg, sizeof msg, "vbat %lu.%02lu V\r\n> ", (unsigned long)(mv / 1000U),
+                       (unsigned long)((mv % 1000U) / 10U));
+        uart2_send_text(msg);
+    }
     uart2_start_rx();
 
     /* Si el estado inicial no es válido se pasa a ERROR */
@@ -160,13 +158,6 @@ void app_init(void)
         current_state = STATE_ERROR;
         state_entry_flag = 1U;
     }
-}
-
-/* Comando adump: deja lista la impresión, que se hace por partes en el estado DUMP. */
-void app_dump_start(void)
-{
-    dump_index = 0U;
-    dump_active = true;
 }
 
 /* main.c llama esta función dentro de while(1): cada llamada ejecuta un paso de la máquina de estados. */
@@ -183,29 +174,14 @@ void app_loop(void)
         } else if (current_event == EV_UART_ERROR) {
             current_state = STATE_UART_ERROR;
             state_entry_flag = 1U;
-        } else if (current_event == EV_CAPTURE_DONE) {
-            current_state = STATE_CAPTURE_DONE;
+        } else if (current_event == EV_RADIO) {
+            current_state = STATE_RADIO;
             state_entry_flag = 1U;
-        } else if (current_event == EV_LED) {
-            current_state = STATE_LED_UPDATE;
+        } else if (current_event == EV_DRIVE) {
+            current_state = STATE_DRIVE;
             state_entry_flag = 1U;
         } else if (current_event == EV_UART_TX) {
             current_state = STATE_UART_TX;
-            state_entry_flag = 1U;
-        } else if (current_event == EV_DUMP) {
-            current_state = STATE_DUMP;
-            state_entry_flag = 1U;
-        } else if (current_event == EV_STREAM) {
-            current_state = STATE_STREAM;
-            state_entry_flag = 1U;
-        } else if (current_event == EV_OLED_PAGE) {
-            current_state = STATE_OLED_PAGE;
-            state_entry_flag = 1U;
-        } else if (current_event == EV_DISPLAY) {
-            current_state = STATE_DISPLAY_DRAW;
-            state_entry_flag = 1U;
-        } else if (current_event == EV_RATE) {
-            current_state = STATE_RATE;
             state_entry_flag = 1U;
         } else if (current_event == EV_BLINK) {
             current_state = STATE_BLINK;
@@ -231,28 +207,18 @@ void app_loop(void)
         state_entry_flag = 1U;
         break;
 
-    case STATE_CAPTURE_DONE:
+    case STATE_RADIO:
         if (state_entry_flag) {
-            const mpu_analysis_t *an;
-            char msg[96];
-
-            /* Se analiza la captura (eje que más vibra y su frecuencia) y se informa. */
-            mpu6050_analyze();
-            an = mpu6050_get_analysis();
-            (void)snprintf(msg, sizeof msg,
-                           "\r\nacap: 512 samples ready, axis %c, freq %lu.%lu Hz, p-p %ld mg (type adump)\r\n> ",
-                           an->axis, (unsigned long)(an->freq_x10 / 10U),
-                           (unsigned long)(an->freq_x10 % 10U), (long)an->p2p_mg);
-            uart2_send_text(msg);
+            radio_task();
             state_entry_flag = 0U;
         }
         current_state = STATE_IDLE;
         state_entry_flag = 1U;
         break;
 
-    case STATE_LED_UPDATE:
+    case STATE_DRIVE:
         if (state_entry_flag) {
-            ws2812_update();
+            drive_task();
             state_entry_flag = 0U;
         }
         current_state = STATE_IDLE;
@@ -262,58 +228,6 @@ void app_loop(void)
     case STATE_UART_TX:
         if (state_entry_flag) {
             uart2_flush();
-            state_entry_flag = 0U;
-        }
-        current_state = STATE_IDLE;
-        state_entry_flag = 1U;
-        break;
-
-    case STATE_DUMP:
-        if (state_entry_flag) {
-            dump_lines();
-            state_entry_flag = 0U;
-        }
-        current_state = STATE_IDLE;
-        state_entry_flag = 1U;
-        break;
-
-    case STATE_STREAM:
-        if (state_entry_flag) {
-            stream_lines();
-            state_entry_flag = 0U;
-        }
-        current_state = STATE_IDLE;
-        state_entry_flag = 1U;
-        break;
-
-    case STATE_OLED_PAGE:
-        if (state_entry_flag) {
-            display_send_page();
-            state_entry_flag = 0U;
-        }
-        current_state = STATE_IDLE;
-        state_entry_flag = 1U;
-        break;
-
-    case STATE_DISPLAY_DRAW:
-        if (state_entry_flag) {
-            static uint8_t draw_count = 0U;
-
-            /* La pantalla se redibuja cada 200 ms, pero el RTC solo se lee cada 600 ms (1 de cada 3). */
-            if ((draw_count % 3U) == 0U) {
-                rtc_update();
-            }
-            draw_count++;
-            display_draw();     /* Dibuja en memoria; las páginas se envían en OLED_PAGE. */
-            state_entry_flag = 0U;
-        }
-        current_state = STATE_IDLE;
-        state_entry_flag = 1U;
-        break;
-
-    case STATE_RATE:
-        if (state_entry_flag) {
-            mpu6050_rate_update();
             state_entry_flag = 0U;
         }
         current_state = STATE_IDLE;
@@ -338,8 +252,7 @@ void app_loop(void)
 }
 
 /* Devuelve el siguiente evento pendiente. Orden de prioridad: datos recibidos, errores de UART,
-   fin de captura, blinky, medición de frecuencia, tira LED, transmisión, adump,
-   páginas de la OLED y pantalla. */
+   radio, tarea de motores (100 ms), blinky y transmisión. */
 static Event_t get_next_event(void)
 {
     if (rx_block[rx_read_index].ready) {
@@ -350,26 +263,19 @@ static Event_t get_next_event(void)
         return EV_UART_ERROR;
     }
 
-    if (capture_done_flag == 1U) {
-        capture_done_flag = 0U;
-        return EV_CAPTURE_DONE;
+    if (radio_flag == 1U) {
+        radio_flag = 0U;
+        return EV_RADIO;
     }
 
-    /* BLINK y RATE son muy cortos y deben atenderse a tiempo; van antes que la pantalla, que es
-       lo más lento (cada página tarda unos 12 ms) y podría acaparar la máquina de estados. */
+    if (drive_flag == 1U) {
+        drive_flag = 0U;
+        return EV_DRIVE;
+    }
+
     if (blink_flag == 1U) {
         blink_flag = 0U;
         return EV_BLINK;
-    }
-
-    if (rate_flag == 1U) {
-        rate_flag = 0U;
-        return EV_RATE;
-    }
-
-    if (led_flag == 1U) {
-        led_flag = 0U;
-        return EV_LED;
     }
 
     /* La transmisión no usa bandera propia: hay evento si hay bytes en cola y el DMA quedó libre. */
@@ -377,26 +283,102 @@ static Event_t get_next_event(void)
         return EV_UART_TX;
     }
 
-    /* adump continúa solo si queda al menos la mitad de la cola libre para otras respuestas. */
-    if (dump_active && (uart2_tx_free() >= (TX_BUF_SIZE / 2U))) {
-        return EV_DUMP;
-    }
-
-    /* Hay muestras en vivo esperando y espacio en la cola de transmisión. */
-    if (mpu6050_stream_available() && (uart2_tx_free() >= (2U * DUMP_LINE_MAX))) {
-        return EV_STREAM;
-    }
-
-    if (display_page_pending()) {
-        return EV_OLED_PAGE;
-    }
-
-    if (display_flag == 1U) {
-        display_flag = 0U;
-        return EV_DISPLAY;
-    }
-
     return EV_NONE;
+}
+
+/* Estado DRIVE: cada 100 ms lee los encoders, revisa el failsafe y avanza la prueba.
+   Si drive.c tiene un mensaje (failsafe, paso de la prueba o stream) se envía por UART. */
+static void drive_task(void)
+{
+    static char text[DRIVE_TEXT_SIZE];
+    static uint8_t telem_count = 0U;
+
+    imu_update();       /* Última lectura del MPU: giroscopio para la odometría. */
+    radio_check();      /* Enlace perdido y pin IRQ en bajo sin flanco. */
+    if (drive_update(text, sizeof text)) {      /* Encoders, failsafe, control PI y prueba. */
+        uart2_send_text(text);
+    }
+    odom_update();      /* Posición y rumbo con los encoders y el giroscopio recién leídos. */
+    if (nav_update(text, sizeof text)) {        /* Graba las maniobras, o las deshace (home). */
+        uart2_send_text(text);
+    }
+
+    /* Cada 200 ms la telemetría viaja al control en un ACK (batería y posición para su pantalla). */
+    telem_count++;
+    if (telem_count >= 2U) {
+        telem_count = 0U;
+        send_telemetry();
+    }
+}
+
+/* Arma el paquete de telemetría (formato en nrf24.h) y lo deja listo para el próximo ACK. */
+static void send_telemetry(void)
+{
+    uint8_t p[LINK_TELEM_LEN];
+    uint32_t mv = vbat_read_mv();
+    int16_t x = (int16_t)(odom_x_mm() / 10);
+    int16_t y = (int16_t)(odom_y_mm() / 10);
+    int16_t h = (int16_t)odom_heading_deg();
+    int16_t v = (int16_t)odom_speed_cms();
+    uint8_t state = 0U;
+
+    if (mv > 65535U) {
+        mv = 65535U;
+    }
+    if (drive_joystick_active()) {
+        state |= LINK_ST_JOYSTICK;
+    }
+    if (drive_pi_enabled()) {
+        state |= LINK_ST_PI;
+    }
+    if (nav_active()) {
+        state |= LINK_ST_HOME;
+    }
+    p[0]  = LINK_TELEM_HDR;
+    p[1]  = (uint8_t)(mv & 0xFFU);
+    p[2]  = (uint8_t)(mv >> 8);
+    p[3]  = (uint8_t)vbat_percent(mv);
+    p[4]  = state;
+    p[5]  = odom_epoch();
+    p[6]  = (uint8_t)((uint16_t)x & 0xFFU);
+    p[7]  = (uint8_t)((uint16_t)x >> 8);
+    p[8]  = (uint8_t)((uint16_t)y & 0xFFU);
+    p[9]  = (uint8_t)((uint16_t)y >> 8);
+    p[10] = (uint8_t)((uint16_t)h & 0xFFU);
+    p[11] = (uint8_t)((uint16_t)h >> 8);
+    p[12] = (uint8_t)((uint16_t)v & 0xFFU);
+    p[13] = (uint8_t)((uint16_t)v >> 8);
+    radio_set_telemetry(p);
+}
+
+/* Estado RADIO: los bytes que mandó el control se procesan igual que los de la UART, así los
+   comandos funcionan por cable y por radio. */
+static void radio_task(void)
+{
+    static uint8_t data[RADIO_RX_MAX];
+    uint16_t n = radio_process(data);
+    int8_t throttle;
+    int8_t steer;
+    uint8_t buttons;
+
+    /* Paquete de manejo de los joysticks: acelerador -> motores, dirección -> servo. */
+    if (radio_get_drive(&throttle, &steer, &buttons)) {
+        if (nav_active()) {
+            /* Volviendo a home: un toque pequeño del joystick se ignora (al presionar el SW
+               derecho para elegir "home" la palanca se mueve un poco y antes eso cancelaba el
+               regreso al instante). Solo un movimiento claro le quita el control a home. */
+            if ((abs(throttle) >= NAV_CANCEL_PCT) || (abs(steer) >= NAV_CANCEL_PCT)) {
+                nav_cancel();
+                drive_joystick(throttle, steer, buttons);
+            }
+        } else {
+            drive_joystick(throttle, steer, buttons);
+        }
+    }
+
+    for (uint16_t i = 0U; i < n; i++) {
+        line_add_byte(data[i]);
+    }
 }
 
 /* Estado UART_RX: procesa byte a byte el bloque listo, fuera de la interrupción,
@@ -605,6 +587,7 @@ static void uart2_start_rx(void)
 /* Agrega datos a la cola de transmisión. Si no caben completos se descartan para no enviar mensajes cortados. */
 static void uart2_send_bytes(const uint8_t *data, uint16_t length)
 {
+    radio_queue(data, length);      /* La misma respuesta también sale por radio si hay control. */
     if (length > (TX_BUF_SIZE - tx_fill_len)) {
         return;
     }
@@ -633,52 +616,7 @@ static void uart2_flush(void)
     }
 }
 
-/* Bytes libres en la cola de transmisión. */
-static uint16_t uart2_tx_free(void)
-{
-    return (uint16_t)(TX_BUF_SIZE - tx_fill_len);
-}
-
-/* Estado DUMP: imprime las muestras capturadas sin bloquear. Agrega líneas mientras quede
-   la mitad de la cola libre; el DMA las envía y el evento EV_DUMP vuelve a aparecer. */
-static void dump_lines(void)
-{
-    char text[DUMP_LINE_MAX];
-    int16_t x, y, z;
-
-    while (dump_active && (uart2_tx_free() >= (TX_BUF_SIZE / 2U))) {
-        if (dump_index >= mpu6050_capture_count()) {
-            dump_active = false;
-            uart2_send_text("adump: end\r\n> ");
-            break;
-        }
-        mpu6050_get_sample(dump_index, &x, &y, &z);
-        (void)snprintf(text, sizeof text, "%u,%d,%d,%d\r\n", dump_index, x, y, z);
-        uart2_send_text(text);
-        dump_index++;
-    }
-}
-
-/* Estado STREAM: pasa las muestras de la cola en vivo a la cola de transmisión mientras haya
-   espacio. Formato: "mag" -> |a| en mg; "xyz" -> x,y,z en cuentas (16384 = 1 g). */
-static void stream_lines(void)
-{
-    char text[DUMP_LINE_MAX];
-    int16_t x, y, z;
-
-    while ((uart2_tx_free() >= DUMP_LINE_MAX) && mpu6050_stream_pop(&x, &y, &z)) {
-        if (mpu6050_stream_get() == STREAM_MAG) {
-            float fx = (float)x, fy = (float)y, fz = (float)z;
-            long mg = (long)((sqrtf((fx * fx) + (fy * fy) + (fz * fz)) * 1000.0f) / (float)MPU_LSB_PER_G);
-            (void)snprintf(text, sizeof text, "%ld\r\n", mg);
-        } else {
-            (void)snprintf(text, sizeof text, "%d,%d,%d\r\n", x, y, z);
-        }
-        uart2_send_text(text);
-    }
-}
-
-/* Mensaje de arranque para saber qué dispositivo respondió. */
+/* Mensaje de arranque para saber qué dispositivo respondió (igual que en el parcial). */
 static void report_status(bool ok, const char *name)
 {
     uart2_send_text(name);
@@ -699,10 +637,7 @@ static void line_add_byte(uint8_t new_byte)
     if ((new_byte == '\r') || (new_byte == '\n')) {
         uart2_send_text("\r\n");
         line_execute();
-        /* Durante adump el indicador "> " se escribe al terminar la impresión. */
-        if (!dump_active) {
-            uart2_send_text("> ");
-        }
+        uart2_send_text("> ");
     } else if (line_len < LINE_MAX_LEN) {
         line[line_len] = (char)new_byte;
         line_len++;

@@ -41,14 +41,21 @@ target_sources(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/Core/Src/App/app.c
     ${CMAKE_SOURCE_DIR}/Core/Src/App/cmd_parser.c
     ${CMAKE_SOURCE_DIR}/Core/Src/App/commands.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/mco.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/i2c_bus.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/rtc.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/oled.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/mpu6050.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/ws2812.c
-    ${CMAKE_SOURCE_DIR}/Core/Src/App/display.c
     ${CMAKE_SOURCE_DIR}/Core/Src/App/tick.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/motor.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/encoder.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/drive.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/servo.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/vbat.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/nrf24.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/imu.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/radio.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/pi.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/odom.c
+    ${CMAKE_SOURCE_DIR}/Core/Src/App/nav.c
+    # Módulos del parcial (Nucleo) que todavía no se usan en la Black Pill. Los archivos siguen en
+    # Core/Src/App; se vuelven a agregar cuando se conecte el hardware (el MPU, por ejemplo):
+    #   mco.c i2c_bus.c rtc.c oled.c mpu6050.c ws2812.c display.c
     
 
     # HAL drivers — one line per file copied in Step 4
@@ -65,6 +72,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c.c
     ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c_ex.c
     ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c
+    ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_adc.c
+    ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_adc_ex.c
 
 
 )
